@@ -1,5 +1,5 @@
 
-name: GhostClean Android CI
+name: GhostClean Android - Auto Build
 
 on:
   push:
@@ -11,131 +11,235 @@ permissions:
   contents: read
 
 concurrency:
-  group: ghostclean-android-${{ github.ref }}
+  group: ghostclean-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   build:
-    name: Build GhostClean APK
+    name: Extract, Validate and Build APK
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 45
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
+      - name: Set up Java 17
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
+          cache: gradle
 
-      - name: Install unzip
-        run: sudo apt-get update && sudo apt-get install -y unzip
+      - name: Prepare workspace
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ghostclean-source"
+          mkdir -p "$RUNNER_TEMP/ghostclean-reports"
+          sudo apt-get update
+          sudo apt-get install -y unzip zip
 
-      - name: Extract GhostClean ZIP automatically
+      - name: Find and extract all ZIP files
         shell: bash
         run: |
           set -euo pipefail
 
-          echo "Searching for project ZIP..."
+          python3 - <<'PY'
+          import os
+          import zipfile
+          from pathlib import Path
 
-          mapfile -t ZIPS < <(
-            find "$GITHUB_WORKSPACE" \
-              -type f -iname "*.zip" \
-              ! -path "*/.git/*"
-          )
+          repo = Path(os.environ["GITHUB_WORKSPACE"])
+          dest = Path(os.environ["RUNNER_TEMP"]) / "ghostclean-source"
+          archives = [
+              p for p in repo.rglob("*")
+              if p.is_file()
+              and p.suffix.lower() == ".zip"
+              and ".git" not in p.parts
+              and ".ci-build" not in p.parts
+          ]
 
-          if [ "${#ZIPS[@]}" -eq 0 ]; then
-            echo "::error::No ZIP file found in repository."
-            exit 1
-          fi
+          if not archives:
+              raise SystemExit("ERROR: Nenhum ZIP encontrado no repositório.")
 
-          for ZIP in "${ZIPS[@]}"; do
-            echo "Extracting: $ZIP"
-            DEST="$RUNNER_TEMP/ghostclean-extracted/$(basename "$ZIP" .zip)"
-            mkdir -p "$DEST"
-            unzip -oq "$ZIP" -d "$DEST"
-          done
+          for index, archive in enumerate(archives):
+              target = dest / f"archive_{index}"
+              target.mkdir(parents=True, exist_ok=True)
 
-      - name: Locate Android Gradle project
-        id: project
+              print(f"Extraindo: {archive}")
+              with zipfile.ZipFile(archive) as z:
+                  for item in z.infolist():
+                      output = (target / item.filename).resolve()
+                      if not output.is_relative_to(target.resolve()):
+                          raise SystemExit(
+                              f"Arquivo ZIP com caminho inseguro: {item.filename}"
+                          )
+                  z.extractall(target)
+
+          print("Extração concluída.")
+          PY
+
+      - name: Locate and validate Android project
+        id: locate
         shell: bash
         run: |
           set -euo pipefail
 
           ROOT="$GITHUB_WORKSPACE"
-          FOUND=""
+          EXTRACTED="$RUNNER_TEMP/ghostclean-source"
+          PROJECT=""
 
           while IFS= read -r FILE; do
             DIR="$(dirname "$FILE")"
 
-            if [ -f "$DIR/app/build.gradle.kts" ] || \
-               [ -f "$DIR/app/build.gradle" ]; then
-              FOUND="$DIR"
+            if { [ -f "$DIR/app/build.gradle.kts" ] || \
+                 [ -f "$DIR/app/build.gradle" ]; } && \
+               { [ -f "$DIR/settings.gradle.kts" ] || \
+                 [ -f "$DIR/settings.gradle" ]; }; then
+              PROJECT="$DIR"
               break
             fi
           done < <(
-            find "$ROOT" "$RUNNER_TEMP/ghostclean-extracted" \
+            find "$ROOT" "$EXTRACTED" \
               -type f \
               \( -name settings.gradle.kts -o -name settings.gradle \) \
+              ! -path "*/.git/*" \
               2>/dev/null
           )
 
-          if [ -z "$FOUND" ]; then
-            echo "::error::Android Gradle project not found."
-            echo "ZIP contents:"
-            find "$RUNNER_TEMP/ghostclean-extracted" -maxdepth 5 -type f
+          if [ -z "$PROJECT" ]; then
+            echo "::error::Projeto Android Gradle completo não encontrado."
+            echo "Arquivos encontrados:"
+            find "$ROOT" "$EXTRACTED" -maxdepth 7 -type f \
+              | head -300
             exit 1
           fi
 
-          echo "Project found: $FOUND"
-          echo "dir=$FOUND" >> "$GITHUB_OUTPUT"
+          echo "Projeto encontrado em: $PROJECT"
+          echo "project_dir=$PROJECT" >> "$GITHUB_OUTPUT"
+
+          if [ ! -f "$PROJECT/gradle.properties" ]; then
+            touch "$PROJECT/gradle.properties"
+          fi
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v6
         with:
           gradle-version: '8.9'
+          cache-cleanup: on-success
 
-      - name: Set up Android SDK
+      - name: Install Android SDK
         uses: android-actions/setup-android@v3
 
-      - name: Install Android SDK packages
+      - name: Install required SDK packages
+        shell: bash
         run: |
-          sdkmanager "platform-tools" \
+          set -euo pipefail
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager \
+            "platform-tools" \
             "platforms;android-35" \
             "build-tools;35.0.0"
 
-      - name: Verify Gradle project
-        working-directory: ${{ steps.project.outputs.dir }}
-        run: gradle --no-daemon tasks --all
-
-      - name: Build Debug APK
-        working-directory: ${{ steps.project.outputs.dir }}
-        run: gradle --no-daemon --stacktrace clean assembleDebug
-
-      - name: Locate generated APK
-        id: apk
-        working-directory: ${{ steps.project.outputs.dir }}
+      - name: Validate project configuration
+        working-directory: ${{ steps.locate.outputs.project_dir }}
         shell: bash
         run: |
           set -euo pipefail
 
-          APK="$(find app/build/outputs/apk/debug \
-            -maxdepth 1 -type f -name '*.apk' | head -n 1)"
+          echo "=== Project files ==="
+          ls -la
+          echo "=== App files ==="
+          ls -la app
+
+          test -f settings.gradle.kts -o -f settings.gradle
+          test -f app/build.gradle.kts -o -f app/build.gradle
+          test -f app/src/main/AndroidManifest.xml
+
+      - name: Verify Gradle tasks
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [ -f ./gradlew ]; then
+            chmod +x ./gradlew
+            ./gradlew --no-daemon tasks --all
+          else
+            gradle --no-daemon tasks --all
+          fi
+
+      - name: Build APK
+        id: compile
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [ -f ./gradlew ]; then
+            ./gradlew --no-daemon --stacktrace clean assembleDebug
+          else
+            gradle --no-daemon --stacktrace clean assembleDebug
+          fi
+
+      - name: Find generated APK
+        id: apk
+        if: success()
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APK="$(find app/build/outputs/apk \
+            -type f -name '*.apk' | head -n 1)"
 
           if [ -z "$APK" ]; then
-            echo "::error::APK was not generated."
+            echo "::error::Build terminou sem gerar APK."
             exit 1
           fi
 
-          echo "Found APK: $APK"
-          echo "path=$PWD/$APK" >> "$GITHUB_OUTPUT"
+          mkdir -p "$RUNNER_TEMP/ghostclean-output"
+          cp "$APK" "$RUNNER_TEMP/ghostclean-output/GhostClean.apk"
 
-      - name: Upload GhostClean APK
+          echo "APK pronto: GhostClean.apk"
+
+      - name: Upload APK
+        if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: GhostClean-Android-debug
-          path: ${{ steps.apk.outputs.path }}
+          name: GhostClean-Android-APK
+          path: ${{ runner.temp }}/ghostclean-output/GhostClean.apk
           if-no-files-found: error
           retention-days: 14
+
+      - name: Save diagnostic information
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "GhostClean CI diagnostics"
+            echo "Commit: $GITHUB_SHA"
+            echo "Runner: $RUNNER_OS"
+            echo "Java:"
+            java -version 2>&1 || true
+            echo "Gradle:"
+            gradle --version 2>&1 || true
+            echo "Project files:"
+            find "$GITHUB_WORKSPACE" \
+              -maxdepth 5 -type f \
+              | head -300
+            echo "Extracted files:"
+            find "$RUNNER_TEMP/ghostclean-source" \
+              -maxdepth 7 -type f \
+              | head -300
+          } > "$RUNNER_TEMP/ghostclean-diagnostics.txt"
+
+      - name: Upload diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: GhostClean-Build-Diagnostics
+          path: ${{ runner.temp }}/ghostclean-diagnostics.txt
+          if-no-files-found: warn
+          retention-days: 7
