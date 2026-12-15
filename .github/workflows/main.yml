@@ -3,7 +3,7 @@ name: GhostClean Android CI
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [main, master]
   pull_request:
   workflow_dispatch:
 
@@ -16,9 +16,9 @@ concurrency:
 
 jobs:
   build:
-    name: Build Android APK
+    name: Build GhostClean APK
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
 
     steps:
       - name: Checkout repository
@@ -30,7 +30,69 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Gradle 8.9
+      - name: Install unzip
+        run: sudo apt-get update && sudo apt-get install -y unzip
+
+      - name: Extract GhostClean ZIP automatically
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "Searching for project ZIP..."
+
+          mapfile -t ZIPS < <(
+            find "$GITHUB_WORKSPACE" \
+              -type f -iname "*.zip" \
+              ! -path "*/.git/*"
+          )
+
+          if [ "${#ZIPS[@]}" -eq 0 ]; then
+            echo "::error::No ZIP file found in repository."
+            exit 1
+          fi
+
+          for ZIP in "${ZIPS[@]}"; do
+            echo "Extracting: $ZIP"
+            DEST="$RUNNER_TEMP/ghostclean-extracted/$(basename "$ZIP" .zip)"
+            mkdir -p "$DEST"
+            unzip -oq "$ZIP" -d "$DEST"
+          done
+
+      - name: Locate Android Gradle project
+        id: project
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ROOT="$GITHUB_WORKSPACE"
+          FOUND=""
+
+          while IFS= read -r FILE; do
+            DIR="$(dirname "$FILE")"
+
+            if [ -f "$DIR/app/build.gradle.kts" ] || \
+               [ -f "$DIR/app/build.gradle" ]; then
+              FOUND="$DIR"
+              break
+            fi
+          done < <(
+            find "$ROOT" "$RUNNER_TEMP/ghostclean-extracted" \
+              -type f \
+              \( -name settings.gradle.kts -o -name settings.gradle \) \
+              2>/dev/null
+          )
+
+          if [ -z "$FOUND" ]; then
+            echo "::error::Android Gradle project not found."
+            echo "ZIP contents:"
+            find "$RUNNER_TEMP/ghostclean-extracted" -maxdepth 5 -type f
+            exit 1
+          fi
+
+          echo "Project found: $FOUND"
+          echo "dir=$FOUND" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v6
         with:
           gradle-version: '8.9'
@@ -39,18 +101,41 @@ jobs:
         uses: android-actions/setup-android@v3
 
       - name: Install Android SDK packages
-        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+        run: |
+          sdkmanager "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0"
 
-      - name: Verify Gradle configuration
+      - name: Verify Gradle project
+        working-directory: ${{ steps.project.outputs.dir }}
         run: gradle --no-daemon tasks --all
 
-      - name: Build debug APK
-        run: gradle --no-daemon --stacktrace assembleDebug
+      - name: Build Debug APK
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: gradle --no-daemon --stacktrace clean assembleDebug
 
-      - name: Upload APK artifact
+      - name: Locate generated APK
+        id: apk
+        working-directory: ${{ steps.project.outputs.dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APK="$(find app/build/outputs/apk/debug \
+            -maxdepth 1 -type f -name '*.apk' | head -n 1)"
+
+          if [ -z "$APK" ]; then
+            echo "::error::APK was not generated."
+            exit 1
+          fi
+
+          echo "Found APK: $APK"
+          echo "path=$PWD/$APK" >> "$GITHUB_OUTPUT"
+
+      - name: Upload GhostClean APK
         uses: actions/upload-artifact@v4
         with:
           name: GhostClean-Android-debug
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: ${{ steps.apk.outputs.path }}
           if-no-files-found: error
           retention-days: 14
